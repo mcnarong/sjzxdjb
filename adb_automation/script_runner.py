@@ -236,6 +236,19 @@ def _looks_like_replenish_modal(image_path):
     return top_ratio >= 0.05 and title_ratio >= 0.04
 
 
+def _green_button_ratio(shot, x1f, y1f, x2f, y2f):
+    """计算指定归一化区域内高亮绿像素占比（用于识别模式卡底栏绿条）。"""
+    width, height = shot.size
+    crop = shot.crop((int(width * x1f), int(height * y1f), int(width * x2f), int(height * y2f)))
+    pixels = list(crop.get_flattened_data() if hasattr(crop, "get_flattened_data") else crop.getdata())
+    if not pixels:
+        return 0.0
+    green_hits = sum(
+        1 for r, g, b in pixels if g >= 180 and (g - r) >= 90 and b >= 80 and (g - b) >= 20
+    )
+    return green_hits / len(pixels)
+
+
 def _looks_like_fenghuo_start_screen(image_path):
     """检测三角洲「烽火地带」模式选择页左下角亮绿色「前往游玩」按钮区域。"""
     try:
@@ -244,16 +257,48 @@ def _looks_like_fenghuo_start_screen(image_path):
             w, h = shot.size
             if w <= h:
                 return False
-            crop = shot.crop((int(w * 0.07), int(h * 0.85), int(w * 0.32), int(h * 0.94)))
-            pixels = list(crop.get_flattened_data() if hasattr(crop, "get_flattened_data") else crop.getdata())
+            return _green_button_ratio(shot, 0.07, 0.85, 0.32, 0.94) >= 0.35
     except Exception:
         return False
-    if not pixels:
+
+
+def _looks_like_other_mode_start_screen(image_path):
+    """检测是否停在「全面战场 / 黑潮爆破 / 红鼠窝竞技场」等非烽火地带模式卡片上。
+
+    先检测目标卡片区域是否存在高亮绿条；若存在，再排除大厅/特勤处/详情页/登录页
+    （大厅右下角“开始行动”绿按钮正好落在 0.78~0.95 区间，且第 4 张卡额外校验顶边绿框）。
+    """
+    try:
+        with Image.open(image_path) as image:
+            shot = image.convert("RGB")
+            w, h = shot.size
+            if w <= h:
+                return False
+            hit = (
+                _green_button_ratio(shot, 0.34, 0.85, 0.59, 0.94) >= 0.35
+                or _green_button_ratio(shot, 0.60, 0.85, 0.78, 0.94) >= 0.35
+                or (
+                    _green_button_ratio(shot, 0.78, 0.85, 0.95, 0.94) >= 0.35
+                    and _green_button_ratio(shot, 0.78, 0.69, 0.95, 0.73) >= 0.04
+                )
+            )
+    except Exception:
         return False
-    green_hits = sum(
-        1 for r, g, b in pixels if g >= 180 and (g - r) >= 90 and b >= 80 and (g - b) >= 20
-    )
-    return (green_hits / len(pixels)) >= 0.35
+    if not hit:
+        return False
+    if (
+        _safe_detector_call(delta_force_main_lobby_point, image_path) is not None
+        or _safe_detector_call(delta_force_special_office_score, image_path) is not None
+        or _safe_detector_call(delta_force_station_detail_score, image_path) is not None
+        or delta_force_login_page_point(image_path) is not None
+    ):
+        return False
+    return True
+
+
+def _looks_like_mode_select_screen(image_path):
+    """是否处于任意三角洲模式选择页（烽火地带或其它模式选中态）。"""
+    return _looks_like_fenghuo_start_screen(image_path) or _looks_like_other_mode_start_screen(image_path)
 
 
 def _delta_force_agreement_checked(image_path, agreement_tap=None):
@@ -367,7 +412,11 @@ def _logout_from_active_game(runner, profile=None):
         if delta_force_login_page_point(path) is not None:
             _ensure_login_agreement_checked(runner, path, profile)
             return True
-        _tap_profile_or_fraction(runner, path, profile, "settings_tap", (0.9417, 0.0463), 2.0)
+        if _looks_like_mode_select_screen(path):
+            # 模式选择页右上角设置齿轮中心为 (2123, 76)，即比例 (0.8846, 0.0704)
+            _tap_profile_or_fraction(runner, path, None, "", (0.8846, 0.0704), 2.0)
+        else:
+            _tap_profile_or_fraction(runner, path, profile, "settings_tap", (0.9417, 0.0463), 2.0)
         _tap_profile_or_fraction(runner, path, profile, "logout_tap", (0.89, 0.9204), 2.0)
         _tap_profile_or_fraction(runner, path, profile, "logout_confirm_tap", (0.62, 0.7204), 2.5)
         deadline = _time.monotonic() + 25.0
@@ -735,18 +784,32 @@ def _patch_wait_foreground_package_action():
             if (
                 _safe_detector_call(delta_force_main_lobby_point, path) is not None
                 or _safe_detector_call(delta_force_special_office_score, path) is not None
-                or _safe_detector_call(delta_force_station_detail_score, path) is not None
                 or _safe_detector_call(_delta_force_start_popup_close_point, path, 0.9, 0.0741, 0.9, 0.0667) is not None
+                or _looks_like_mode_select_screen(path)
             ):
-                self.log(f"{label}: 检测到游戏跳过登录页直接进入了旧登录态，先退出登录再重新登录当前 QQ")
-                if _logout_from_active_game(self, profile):
-                    self.client.screenshot(path)
-                    login_pt = delta_force_login_page_point(path)
-                    if login_pt is not None:
-                        _ensure_login_agreement_checked(self, path, profile, assume_login_page=True)
-                        confirmed_point = login_pt
-                        self.log(f"{label}: 退出旧登录态成功，检测到登录页已就绪 {login_pt}")
-                        break
+                self.sleep_interruptible(1.5)
+                self.client.screenshot(path)
+                login_pt = delta_force_login_page_point(path)
+                if login_pt is not None:
+                    _ensure_login_agreement_checked(self, path, profile, assume_login_page=True)
+                    confirmed_point = login_pt
+                    self.log(f"{label}: 过渡画面后检测到登录页已就绪 {login_pt}")
+                    break
+                if (
+                    _safe_detector_call(delta_force_main_lobby_point, path) is not None
+                    or _safe_detector_call(delta_force_special_office_score, path) is not None
+                    or _safe_detector_call(_delta_force_start_popup_close_point, path, 0.9, 0.0741, 0.9, 0.0667) is not None
+                    or _looks_like_mode_select_screen(path)
+                ):
+                    self.log(f"{label}: 检测到游戏跳过登录页直接进入了旧登录态，先退出登录再重新登录当前 QQ")
+                    if _logout_from_active_game(self, profile):
+                        self.client.screenshot(path)
+                        login_pt = delta_force_login_page_point(path)
+                        if login_pt is not None:
+                            _ensure_login_agreement_checked(self, path, profile, assume_login_page=True)
+                            confirmed_point = login_pt
+                            self.log(f"{label}: 退出旧登录态成功，检测到登录页已就绪 {login_pt}")
+                            break
             last_brightness = _image_mean_brightness(path)
             now = _time.monotonic()
             if now - last_wait_log >= 6.0:
@@ -883,6 +946,7 @@ def _patch_wait_foreground_package_action():
         path.parent.mkdir(parents=True, exist_ok=True)
         deadline = _time.monotonic() + ready_timeout
         relogin_count = 0
+        mode_switch_taps = 0
         last_wait_log = 0.0
         for _poll in range(60):
             if _time.monotonic() >= deadline:
@@ -900,6 +964,14 @@ def _patch_wait_foreground_package_action():
                 self.log(f"{label}: 检测到「前往游玩」按钮已就绪，点击 {x},{y}")
                 self.client.tap(x, y)
                 return
+            if mode_switch_taps < 2 and _looks_like_other_mode_start_screen(path):
+                mode_switch_taps += 1
+                self.log(
+                    f"{label}: 检测到当前选中了其它模式（如全面战场），先点击烽火地带切换 ({x},{y}) (第 {mode_switch_taps}/2 次)"
+                )
+                self.client.tap(x, y)
+                self.sleep_interruptible(1.5)
+                continue
             if (
                 _safe_detector_call(delta_force_main_lobby_point, path) is not None
                 or _safe_detector_call(delta_force_special_office_score, path) is not None
@@ -934,6 +1006,11 @@ def _patch_wait_foreground_package_action():
 
         self.log(f"{label}: 等待 {ready_timeout:g}s 未识别到「前往游玩」特征，按预设坐标兜底点击 {x},{y}")
         self.client.tap(x, y)
+        self.sleep_interruptible(1.5)
+        self.client.screenshot(path)
+        if _looks_like_fenghuo_start_screen(path):
+            self.log(f"{label}: 兜底点击后切到了烽火地带选中态，补点第二次进入大厅 ({x},{y})")
+            self.client.tap(x, y)
 
     def run_step_with_wait_foreground(self, action, step):
         if action == "wait_foreground_package":
@@ -1158,13 +1235,14 @@ def _recover_qq_open(runner, config):
         if (
             _safe_detector_call(delta_force_main_lobby_point, path) is not None
             or _safe_detector_call(delta_force_special_office_score, path) is not None
-            or _safe_detector_call(delta_force_station_detail_score, path) is not None
             or _safe_detector_call(_delta_force_start_popup_close_point, path, 0.9, 0.0741, 0.9, 0.0667) is not None
+            or _looks_like_mode_select_screen(path)
         ):
             runner.log("QQ 授权页没打开: 检测到已自动进入旧登录态，先执行退出登录")
             if _logout_from_active_game(runner, profile):
                 client.screenshot(path)
                 if delta_force_login_page_point(path) is not None:
+                    _ensure_login_agreement_checked(runner, path, profile, assume_login_page=True)
                     break
         brightness = _image_mean_brightness(path)
         if brightness is not None and brightness < 12:
@@ -1183,8 +1261,21 @@ def _recover_qq_open(runner, config):
 def _patch_improved_special_office_detection():
     global delta_force_special_office_score
     global delta_force_reward_screen_score
+    global delta_force_station_detail_score
     _orig_score = delta_force_special_office_score
     _orig_reward_score = delta_force_reward_screen_score
+    _orig_detail_score = delta_force_station_detail_score
+
+    def delta_force_station_detail_score_robust(image_path):
+        """过滤高亮度加载/建筑 CG 与登录页，避免 detail_score 误判。"""
+        score = _orig_detail_score(image_path)
+        if score is None or float(score) > 0.28:
+            return None
+        if delta_force_login_page_point(image_path) is not None:
+            return None
+        return score
+
+    delta_force_station_detail_score = delta_force_station_detail_score_robust
 
     def delta_force_reward_screen_score_safe(image_path):
         """排除详情页 / 特勤处 / 登录页 / 大厅 / 补齐弹窗 / 开始弹窗，避免误判成奖励动画。"""
@@ -1322,6 +1413,26 @@ def _patch_improved_special_office_detection():
                 if score is not None:
                     self.log(f"自愈成功：关弹窗后已在特勤处，识别分数 {score:.3f}")
                     break
+            if _looks_like_mode_select_screen(screenshot_path):
+                self.log("自愈诊断 - 检测到仍停留在模式选择页，点击烽火地带进入大厅（避开右上角齿轮设置）")
+                if _looks_like_other_mode_start_screen(screenshot_path):
+                    _tap_fraction(self.client, screenshot_path, (0.1221, 0.8454))
+                    self.sleep_interruptible(1.5)
+                _tap_fraction(self.client, screenshot_path, (0.1221, 0.8454))
+                self.sleep_interruptible(5.0)
+                self.client.screenshot(screenshot_path)
+                popup_res2 = _delta_force_start_popup_close_point(screenshot_path, 0.9, 0.0741, 0.9, 0.0667)
+                if popup_res2 is not None:
+                    self.log(f"自愈诊断 - 进大厅后检测到活动弹窗，点击关闭 X: {popup_res2[0]},{popup_res2[1]}")
+                    self.client.tap(int(popup_res2[0]), int(popup_res2[1]))
+                    self.sleep_interruptible(2.0)
+                _tap_fraction(self.client, screenshot_path, RECOVER_ENTRY)
+                self.sleep_interruptible(3.5)
+                self.client.screenshot(screenshot_path)
+                score = delta_force_special_office_score(screenshot_path)
+                if score is not None:
+                    self.log(f"自愈成功：从模式选择页进入特勤处，识别分数 {score:.3f}")
+                continue
             if delta_force_main_lobby_point(screenshot_path) is not None:
                 self.log("自愈诊断 - 已确认在大厅，直接点击特勤处入口重新进入")
                 _tap_fraction(self.client, screenshot_path, RECOVER_ENTRY)

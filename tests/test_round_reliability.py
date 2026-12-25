@@ -562,5 +562,150 @@ class RoundReliabilityTests(unittest.TestCase):
             Image.new("RGB", (240, 108), (35, 40, 45)).save(dark_img)
             self.assertFalse(sr._looks_like_fenghuo_start_screen(dark_img))
 
+    def test_other_mode_detector_recognizes_quanmian_and_rejects_lobby_green_button(self):
+        from PIL import Image, ImageDraw
+        with tempfile.TemporaryDirectory() as root:
+            quanmian_img = Path(root) / "quanmian.png"
+            im = Image.new("RGB", (240, 108), (20, 25, 30))
+            ImageDraw.Draw(im).rectangle([int(240 * 0.34), int(108 * 0.85), int(240 * 0.59), int(108 * 0.94)], fill=(20, 235, 130))
+            im.save(quanmian_img)
+            with patch.object(sr, "delta_force_main_lobby_point", return_value=None), \
+                 patch.object(sr, "delta_force_special_office_score", return_value=None), \
+                 patch.object(sr, "delta_force_station_detail_score", return_value=None), \
+                 patch.object(sr, "delta_force_login_page_point", return_value=None):
+                self.assertTrue(sr._looks_like_other_mode_start_screen(quanmian_img))
+                self.assertFalse(sr._looks_like_fenghuo_start_screen(quanmian_img))
+                self.assertTrue(sr._looks_like_mode_select_screen(quanmian_img))
+
+            # 大厅右下角「开始行动」绿按钮落在 0.78..0.95 x 0.85..0.94，但没有第4张卡顶边绿框，且在大厅也会被直接排除
+            lobby_like_img = Path(root) / "lobby_green.png"
+            im2 = Image.new("RGB", (240, 108), (20, 25, 30))
+            ImageDraw.Draw(im2).rectangle([int(240 * 0.78), int(108 * 0.85), int(240 * 0.95), int(108 * 0.94)], fill=(20, 235, 130))
+            im2.save(lobby_like_img)
+            with patch.object(sr, "delta_force_main_lobby_point", return_value=None), \
+                 patch.object(sr, "delta_force_special_office_score", return_value=None), \
+                 patch.object(sr, "delta_force_station_detail_score", return_value=None), \
+                 patch.object(sr, "delta_force_login_page_point", return_value=None):
+                self.assertFalse(sr._looks_like_other_mode_start_screen(lobby_like_img))
+
+            with patch.object(sr, "delta_force_main_lobby_point", return_value=(1200, 900)):
+                self.assertFalse(sr._looks_like_other_mode_start_screen(quanmian_img))
+
+    def test_tap_delta_force_start_game_switches_from_other_mode_and_taps_twice(self):
+        step = {
+            "action": "tap_delta_force_start_game",
+            "x": 293,
+            "y": 913,
+            "ready_timeout": 20.0,
+            "note": "点击开始游戏",
+        }
+        with tempfile.TemporaryDirectory() as root:
+            runner = self.runner(root)
+            runner.client.screenshot = Mock()
+            with patch.object(sr, "_blocking_overlay_action", return_value=(None, None)), \
+                 patch.object(sr, "_looks_like_fenghuo_start_screen", side_effect=[False, True]), \
+                 patch.object(sr, "_looks_like_other_mode_start_screen", side_effect=[True, False]), \
+                 patch.object(sr, "delta_force_main_lobby_point", return_value=None), \
+                 patch.object(sr, "delta_force_special_office_score", return_value=None), \
+                 patch.object(sr, "_delta_force_start_popup_close_point", return_value=None), \
+                 patch.object(sr, "delta_force_login_page_point", return_value=None):
+                runner.run_step("tap_delta_force_start_game", step)
+            self.assertEqual(runner.client.tap.call_args_list, [((293, 913),), ((293, 913),)])
+
+    def test_tap_login_qq_logs_out_when_game_skips_to_mode_select_screen(self):
+        with tempfile.TemporaryDirectory() as root:
+            runner = self.runner(root)
+            runner.client.screenshot = Mock()
+            runner.sleep_interruptible = Mock()
+            with patch.object(sr, "_blocking_overlay_action", return_value=(None, None)), \
+                 patch.object(sr, "delta_force_login_page_point", side_effect=[None, None, (1392, 829)]), \
+                 patch.object(sr, "delta_force_main_lobby_point", return_value=None), \
+                 patch.object(sr, "delta_force_special_office_score", return_value=None), \
+                 patch.object(sr, "_delta_force_start_popup_close_point", return_value=None), \
+                 patch.object(sr, "_looks_like_mode_select_screen", return_value=True), \
+                 patch.object(sr, "_logout_from_active_game", return_value=True) as mock_logout, \
+                 patch.object(sr, "_ensure_login_agreement_checked"):
+                runner.run_step("tap_login_qq", {"x": 1390, "y": 850, "ready_timeout": 15.0})
+            mock_logout.assert_called_once()
+            runner.client.tap.assert_called_once_with(1390, 850)
+
+    def test_tap_login_qq_skips_logout_when_transient_cg_resolves_to_login_page(self):
+        with tempfile.TemporaryDirectory() as root:
+            runner = self.runner(root)
+            runner.client.screenshot = Mock()
+            runner.sleep_interruptible = Mock()
+            with patch.object(sr, "_blocking_overlay_action", return_value=(None, None)), \
+                 patch.object(sr, "delta_force_login_page_point", side_effect=[None, (1392, 829)]), \
+                 patch.object(sr, "delta_force_main_lobby_point", return_value=None), \
+                 patch.object(sr, "delta_force_special_office_score", return_value=None), \
+                 patch.object(sr, "_delta_force_start_popup_close_point", return_value=None), \
+                 patch.object(sr, "_looks_like_mode_select_screen", return_value=True), \
+                 patch.object(sr, "_logout_from_active_game", return_value=True) as mock_logout, \
+                 patch.object(sr, "_ensure_login_agreement_checked") as mock_agree:
+                runner.run_step("tap_login_qq", {"x": 1390, "y": 850, "ready_timeout": 15.0})
+            mock_logout.assert_not_called()
+            mock_agree.assert_called_once()
+            runner.client.tap.assert_called_once_with(1390, 850)
+
+    def test_logout_from_mode_select_uses_gear_icon_coordinates(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as root:
+            runner = self.runner(root)
+            def fake_shot(out_path):
+                Image.new("RGB", (2400, 1080), (20, 25, 30)).save(out_path)
+            runner.client.screenshot = Mock(side_effect=fake_shot)
+            profile = {
+                "settings_tap": {"x": 2260, "y": 50},
+                "logout_tap": {"x": 2136, "y": 994},
+                "logout_confirm_tap": {"x": 1488, "y": 778},
+            }
+            with patch.object(sr, "delta_force_login_page_point", side_effect=[None, None, (1392, 829)]), \
+                 patch.object(sr, "_blocking_overlay_action", return_value=(None, None)), \
+                 patch.object(sr, "_delta_force_start_popup_close_point", return_value=None), \
+                 patch.object(sr, "_looks_like_replenish_modal", return_value=False), \
+                 patch.object(sr, "delta_force_station_detail_score", return_value=None), \
+                 patch.object(sr, "delta_force_special_office_score", return_value=None), \
+                 patch.object(sr, "_looks_like_mode_select_screen", return_value=True), \
+                 patch.object(sr, "_ensure_login_agreement_checked"):
+                ok = sr._logout_from_active_game(runner, profile)
+            self.assertTrue(ok)
+            self.assertEqual(runner.client.tap.call_args_list[0], ((2123, 76),))
+            self.assertEqual(runner.client.tap.call_args_list[1], ((2136, 994),))
+            self.assertEqual(runner.client.tap.call_args_list[2], ((1488, 778),))
+
+    def test_verify_special_office_recovers_from_mode_select_without_tapping_gear(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as root:
+            runner = self.runner(root)
+            def fake_shot(out_path):
+                Image.new("RGB", (2400, 1080), (20, 25, 30)).save(out_path)
+            runner.client.screenshot = Mock(side_effect=fake_shot)
+            with patch.object(sr, "delta_force_login_page_point", return_value=None), \
+                 patch.object(sr, "delta_force_special_office_score", side_effect=[None, None, 0.16]), \
+                 patch.object(sr, "_blocking_overlay_action", return_value=(None, None)), \
+                 patch.object(sr, "_delta_force_start_popup_close_point", return_value=None), \
+                 patch.object(sr, "_looks_like_mode_select_screen", return_value=True), \
+                 patch.object(sr, "_looks_like_other_mode_start_screen", return_value=True):
+                runner._verify_delta_force_special_office({"screenshot_path": "captures/so_check.png"})
+            taps = [c[0] for c in runner.client.tap.call_args_list]
+            self.assertNotIn((2160, 80), taps)
+            self.assertEqual(taps[:2], [(293, 913), (293, 913)])
+            self.assertEqual(taps[-1], (1020, 1032))
+
+    def test_station_detail_score_rejects_high_brightness_cg_and_login_page(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        cg_capture = repo_root / "captures" / "delta_force_login_ready.png"
+        if cg_capture.exists():
+            self.assertIsNone(sr.delta_force_station_detail_score(str(cg_capture)))
+        with tempfile.TemporaryDirectory() as root:
+            bright_png = Path(root) / "bright_cg.png"
+            from PIL import Image
+            Image.new("RGB", (2400, 1080), (205, 195, 170)).save(bright_png)
+            self.assertIsNone(sr.delta_force_station_detail_score(str(bright_png)))
+            dark_png = Path(root) / "dark_with_login.png"
+            Image.new("RGB", (2400, 1080), (20, 24, 30)).save(dark_png)
+            with patch.object(sr, "delta_force_login_page_point", return_value=(1390, 850)):
+                self.assertIsNone(sr.delta_force_station_detail_score(str(dark_png)))
+
 if __name__ == "__main__":
     unittest.main()
