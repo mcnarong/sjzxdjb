@@ -40,6 +40,11 @@ def _make_qq_account_xml(current_name, current_id, switchable):
 
 
 class RoundReliabilityTests(unittest.TestCase):
+    def setUp(self):
+        # 旧流程模拟器也会触发账号缓存，隔离于用户运行目录。
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch("adb_automation.qq_account_skip.KNOWN_QQ_ACCOUNTS_PATH", Path(root) / "accounts.json"))
+
     def workflow(self):
         flow = wf.AutomationWorkflow(Mock(), log=Mock())
         flow.current_device_info = lambda: None

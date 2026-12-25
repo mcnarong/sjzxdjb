@@ -11,6 +11,10 @@ from pathlib import Path as _Path
 from .adb import RESOURCE_ROOT as _ADB_RESOURCE_ROOT
 from .adb import RUNTIME_ROOT as _ADB_RUNTIME_ROOT
 from .wait_settings import get_wait_seconds as _wait_seconds
+from .qq_account_skip import (
+    account_matches_skip, format_skip_summary, load_known_qq_accounts,
+    normalize_skip_accounts, save_known_qq_accounts,
+)
 
 
 def _bundle_root():
@@ -204,7 +208,7 @@ def _ensure_qq_stopped_before_entry(steps):
 def _patch_login_steps(workflow, steps):
     """登录阶段加保险：
     1) 「如果显示登录页则点击 QQ 登录」-> tap_login_qq（等资源校验/登录按钮真正就绪、校验协议勾选、关弹窗再点）；
-    2) 「QQ 第一层/第二层授权」-> tap_qq_authorize（等加载、识别“同意”、一键登录快速止损）；
+    2) 「QQ 第一层/第二层授权」-> tap_qq_authorize（等加载、识别“同意”、一键登录恢复）；
     3) 「等待 QQ 授权页打开」-> 挂 recover_qq_open（10 秒没起来就关提示 + 重新点一次）。
     """
     profile = {}
@@ -1255,7 +1259,7 @@ def _patch_resilient_full_automation():
             elif len(str(account.get("label") or "")) > len(str(existing.get("label") or "")):
                 existing.update(account)
 
-    def _prepare_qq_switch_steps(base_steps, exclude_keys, target_key):
+    def _prepare_qq_switch_steps(base_steps, exclude_keys, target_key, skip_keys):
         prepared = []
         for step in base_steps:
             if isinstance(step, dict) and step.get("action") == "tap_qq_account_last":
@@ -1268,9 +1272,13 @@ def _patch_resilient_full_automation():
                     cloned["target_key"] = target_key
                 else:
                     cloned.pop("target_key", None)
+                cloned["skip_keys"] = sorted(skip_keys)
                 prepared.append(cloned)
             elif isinstance(step, dict):
-                prepared.append(dict(step))
+                cloned = dict(step)
+                if skip_keys:
+                    cloned["skip_keys"] = sorted(skip_keys)
+                prepared.append(cloned)
             else:
                 prepared.append(step)
         return prepared
@@ -1282,6 +1290,7 @@ def _patch_resilient_full_automation():
         df_succeeded,
         account_records,
         roster,
+        skip_keys=None,
     ):
         succeeded_labels = []
         failed_details = []
@@ -1312,6 +1321,7 @@ def _patch_resilient_full_automation():
 
         missed_accounts = [
             acct for acct in roster if not (_account_keys(acct) & attempted_keys)
+            and not (skip_keys and account_matches_skip(acct, skip_keys))
         ]
         workflow.log(
             f"完整流程结束：三角洲成功 {df_succeeded}/{rounds} 轮"
@@ -1324,6 +1334,9 @@ def _patch_resilient_full_automation():
         )
         if failed_details:
             workflow.log(f"执行失败账号({len(failed_details)}): " + "；".join(failed_details))
+        skipped = [a for a in roster if account_matches_skip(a, skip_keys)]
+        if skipped:
+            workflow.log(f"已跳过账号({len(skipped)}): " + "、".join(a["label"] for a in skipped))
         if missed_accounts:
             workflow.log(
                 f"未执行(漏掉)账号({len(missed_accounts)}): "
@@ -1339,26 +1352,36 @@ def _patch_resilient_full_automation():
     def run_full_automation_resilient(self, dry_run=False):
         options = getattr(self, "options", None)
         smart = bool(getattr(options, "delta_force_smart_check", False))
-        if dry_run or not smart:
-            # 预演和旧脚本模式完全沿用原实现
+        skip_keys = set(normalize_skip_accounts(getattr(options, "qq_skip_accounts", [])))
+        if dry_run or (not smart and not skip_keys):
+            # 预演与无跳过名单的旧脚本模式沿用原实现。
             return original_run_full(self, dry_run)
 
         self.check_stop_requested()
+        known_accounts = load_known_qq_accounts()
         rounds = self.selected_full_flow_rounds()
         qq_payload = self.build_qq_switch_account_payload()
+        if skip_keys and not any(s.get("action") == "tap_qq_account_last" for s in qq_payload["steps"]):
+            # 配置总数为 1 时旧脚本只有一条 log，仍需按手机实际名单预检。
+            qq_payload = self.build_qq_switch_account_payload(include_select=False)
+            qq_payload["steps"] = [*qq_payload["steps"], {
+                "action": "tap_qq_account_last",
+                "open_from_messages": self.qq_open_from_messages_config(self.selected_qq_device_profile()),
+            }, {"action": "sleep", "seconds": _wait_seconds("qq_switch_complete")},
+                {"action": "finish_qq_switch_to_home"}]
         original_log = self.log
         self.log(f"完整流程轮数: {rounds}")
 
         # 多轮无人值守隔离模式由调度器兜底，禁用每步 600 秒阻塞人工弹窗
         saved_manual_intervention = getattr(self, "manual_intervention", None)
-        if rounds > 1:
+        if rounds > 1 or skip_keys:
             self.manual_intervention = None
 
         roster = []
         roster_by_key = {}
         initial_account = None
         current_expected = None
-        cycle_attempted = set()
+        cycle_attempted = set(skip_keys)
         account_records = []
         completed_full = 0
         df_succeeded = 0
@@ -1366,48 +1389,156 @@ def _patch_resilient_full_automation():
         pending_qq_switch = False
         fatal_exc = None
 
+        def _skip_exclusions():
+            keys = set(skip_keys)
+            if skip_keys:
+                for account in roster:
+                    if account_matches_skip(account, skip_keys):
+                        keys.update(_account_keys(account))
+            return keys
+
+        def _configure_runner(runner, exclude):
+            runner._qq_skip_keys = set(skip_keys)
+            runner._qq_known_accounts = [dict(a) for a in known_accounts]
+            runner._qq_exclude_keys = set(exclude)
+            return runner
+
+        def _remember_state(state):
+            nonlocal known_accounts
+            if not isinstance(state, dict):
+                return
+            accounts = [state.get("current"), *(state.get("switchable") or [])]
+            if any(isinstance(a, dict) for a in accounts):
+                _register_accounts(roster, roster_by_key, accounts)
+                known_accounts = save_known_qq_accounts(roster) or list(roster)
+
+        def _run_delta():
+            # 智能生产内部自行创建 runner，仅本次调用临时注入名单。
+            factory = self._runner
+            had_override = "_runner" in vars(self)
+            runners = []
+
+            def configured(*args, **kwargs):
+                runner = _configure_runner(factory(*args, **kwargs), cycle_attempted | _skip_exclusions())
+                runners.append(runner)
+                return runner
+
+            self._runner = configured
+            try:
+                if smart:
+                    self.run_delta_force_production_smart()
+                else:
+                    self.run_delta_force_production()
+            finally:
+                if had_override:
+                    self._runner = factory
+                else:
+                    del self._runner
+                for runner in runners:
+                    _remember_state(getattr(runner, "last_qq_account_state", None))
+
+        def _run_qq_steps(runner, steps):
+            try:
+                runner.run_steps(steps)
+            finally:
+                state = getattr(runner, "last_qq_account_state", None)
+                _remember_state(state)
+            return state
+
+        def _qq_runner(exclude):
+            runner = _configure_runner(self._runner(), exclude)
+            screen = qq_payload["screen"]
+            runner.dry_run_size = (int(screen["dry_run_width"]), int(screen["dry_run_height"]))
+            return runner
+
         def _execute_qq_switch(*, attach_last_record, is_final_round):
             nonlocal initial_account, current_expected
-            exclude = set(cycle_attempted) | _account_keys(current_expected)
+            skipped = _skip_exclusions()
+            exclude = cycle_attempted | _account_keys(current_expected) | skipped
             target_key = ""
             if roster and len([a for a in roster if not (_account_keys(a) & exclude)]) == 0:
-                if is_final_round and initial_account is not None:
-                    if not (_account_keys(initial_account) & _account_keys(current_expected)):
+                if is_final_round and initial_account is not None and not account_matches_skip(initial_account, skip_keys):
+                    if skip_keys or not (_account_keys(initial_account) & _account_keys(current_expected)):
                         target_key = str(initial_account.get("key") or "")
                 elif not is_final_round:
                     cycle_attempted.clear()
-                    exclude = _account_keys(current_expected)
+                    cycle_attempted.update(skipped)
+                    exclude = _account_keys(current_expected) | skipped
 
-            steps = _prepare_qq_switch_steps(qq_payload["steps"], exclude, target_key)
-            qq_runner = self._runner()
-            screen = qq_payload["screen"]
-            qq_runner.dry_run_size = (int(screen["dry_run_width"]), int(screen["dry_run_height"]))
-            qq_runner.run_steps(steps)
-
-            qq_state = getattr(qq_runner, "last_qq_account_state", None)
+            steps = _prepare_qq_switch_steps(qq_payload["steps"], exclude, target_key, skip_keys)
+            qq_state = _run_qq_steps(_qq_runner(exclude), steps)
             if isinstance(qq_state, dict):
                 discovered_cur = qq_state.get("current")
-                discovered_switchable = qq_state.get("switchable") or []
-                _register_accounts(
-                    roster,
-                    roster_by_key,
-                    ([discovered_cur] if isinstance(discovered_cur, dict) else []) + list(discovered_switchable),
-                )
                 if initial_account is None and isinstance(discovered_cur, dict):
                     initial_account = dict(discovered_cur)
-                if isinstance(discovered_cur, dict):
+                if isinstance(discovered_cur, dict) and not qq_state.get("switched_during_login"):
                     if attach_last_record and account_records:
                         account_records[-1]["account"] = dict(discovered_cur)
                     cycle_attempted.update(_account_keys(discovered_cur))
                     self.log(f"本轮 QQ 账号确认: {discovered_cur['label']}")
                 selected_target = qq_state.get("selected_target")
                 if isinstance(selected_target, dict):
+                    if skip_keys and account_matches_skip(selected_target, skip_keys):
+                        raise StepVerificationError("QQ 切换目标在跳过名单中")
                     current_expected = dict(selected_target)
                     self.log(f"已切换到下一待执行账号: {current_expected['label']}")
                 elif isinstance(discovered_cur, dict):
                     current_expected = dict(discovered_cur)
+            if skip_keys and (not isinstance(qq_state, dict) or not qq_state.get("selected_target")
+                              or account_matches_skip(current_expected, skip_keys)):
+                raise StepVerificationError("未确认 QQ 已切换至非跳过账号")
+
+        def _preflight():
+            nonlocal initial_account, current_expected
+            self.log("检查 QQ 跳过名单，先打开账号列表")
+            runner = _qq_runner(skip_keys)
+            base = qq_payload["steps"]
+            select = next(i for i, step in enumerate(base) if step.get("action") == "tap_qq_account_last")
+            opening = base[:select]
+            try:
+                state = _run_qq_steps(runner, _prepare_qq_switch_steps(opening, skip_keys, "", skip_keys))
+                if not isinstance(state, dict) or not state.get("current"):
+                    probe = dict(base[select])
+                    probe["skip_keys"] = sorted(skip_keys)
+                    state = runner._qq_account_state(probe)
+                    _remember_state(state)
+            except StepVerificationError:
+                # 若下线时登录面板已显示全部账号都被跳过，无需登录即可收尾。
+                blocked = getattr(runner, "_qq_blocked_picker_accounts", None)
+                if not blocked or not all(account_matches_skip(a, skip_keys) for a in blocked):
+                    raise
+                state = {"current": None, "switchable": blocked}
+                _remember_state(state)
+            discovered_cur = state.get("current") if isinstance(state, dict) else None
+            eligible = [a for a in roster if not account_matches_skip(a, skip_keys)]
+            effective_rounds = min(rounds, len(eligible)) if roster else rounds
+            self.log(f"跳过账号: {format_skip_summary(skip_keys, known_accounts)}；实际轮数: {effective_rounds}")
+            if roster and not eligible:
+                self.log("所有已识别账号均在跳过名单中，本次完整流程不执行")
+                self.client.keyevent("HOME")
+                return 0
+            if not isinstance(discovered_cur, dict):
+                raise StepVerificationError("未识别当前 QQ 账号，无法核对跳过名单")
+            if account_matches_skip(discovered_cur, skip_keys):
+                exclude = _skip_exclusions()
+                _configure_runner(runner, exclude)
+                steps = _prepare_qq_switch_steps(base[select:], exclude, "", skip_keys)
+                state = _run_qq_steps(runner, steps)
+                target = state.get("selected_target") if isinstance(state, dict) else None
+                if not isinstance(target, dict) or account_matches_skip(target, skip_keys):
+                    raise StepVerificationError("未能切换至跳过名单以外的 QQ 账号")
+                current_expected = dict(target)
+                self.log(f"当前账号在跳过名单中，已切换到: {target['label']}")
+            else:
+                current_expected = dict(discovered_cur)
+                self.client.keyevent("HOME")
+            initial_account = dict(current_expected)
+            return effective_rounds
 
         try:
+            # Step 0: 只在有跳过名单时预检，避免第一轮误入游戏。
+            if skip_keys:
+                rounds = _preflight()
             for round_index in range(1, rounds + 1):
                 phase = "QQ 补切账号阶段" if pending_qq_switch else "三角洲阶段"
 
@@ -1466,7 +1597,7 @@ def _patch_resilient_full_automation():
                         cycle_attempted.update(_account_keys(current_expected))
 
                     try:
-                        self.run_delta_force_production_smart()
+                        _run_delta()
                         record["df_status"] = "succeeded"
                         df_succeeded += 1
                     except BaseException as exc:
@@ -1489,7 +1620,7 @@ def _patch_resilient_full_automation():
                             _recover_after_failure(self, exc, stop_dfm=True, stop_qq=True)
                             try:
                                 self.check_stop_requested()
-                                self.run_delta_force_production_smart()
+                                _run_delta()
                                 record["df_status"] = "succeeded"
                                 record["df_error"] = ""
                                 df_succeeded += 1
@@ -1561,6 +1692,7 @@ def _patch_resilient_full_automation():
                 df_succeeded=df_succeeded,
                 account_records=account_records,
                 roster=roster,
+                skip_keys=skip_keys,
             )
             if fatal_exc is not None:
                 raise fatal_exc
@@ -1573,3 +1705,33 @@ def _patch_resilient_full_automation():
 
 _patch_resilient_full_automation()
 del _patch_resilient_full_automation
+
+
+def _patch_qq_skip_options():
+    original_init = WorkflowOptions.__init__
+    original_from_config = WorkflowOptions.from_config.__func__
+    original_to_config = WorkflowOptions.to_config
+
+    def init(self, *args, qq_skip_accounts=None, **kwargs):
+        original_init(self, *args, **kwargs)
+        self.qq_skip_accounts = normalize_skip_accounts(qq_skip_accounts)
+
+    @classmethod
+    def from_config(cls, value):
+        options = original_from_config(cls, value)
+        if isinstance(value, dict):
+            options.qq_skip_accounts = normalize_skip_accounts(value.get("qq_skip_accounts"))
+        return options
+
+    def to_config(self):
+        config = original_to_config(self)
+        config["qq_skip_accounts"] = normalize_skip_accounts(getattr(self, "qq_skip_accounts", []))
+        return config
+
+    WorkflowOptions.__init__ = init
+    WorkflowOptions.from_config = from_config
+    WorkflowOptions.to_config = to_config
+
+
+_patch_qq_skip_options()
+del _patch_qq_skip_options

@@ -56,6 +56,7 @@ $PreservedFiles = @(
   "wait_settings.json",
   "power_control.json",
   "schedule_config.json",
+  "qq_accounts_cache.json",
   "activation.dat",
   "revocation_cache.dat"
 )
@@ -114,6 +115,7 @@ Invoke-Checked "py" @(
   "--hidden-import", "adb_automation.maintenance",
   "--hidden-import", "adb_automation.power_control",
   "--hidden-import", "adb_automation.preflight",
+  "--hidden-import", "adb_automation.qq_account_skip",
   "--hidden-import", "adb_automation.run_log",
   "--hidden-import", "adb_automation.scheduler",
   "--hidden-import", "adb_automation.script_runner",

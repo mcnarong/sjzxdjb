@@ -12,6 +12,10 @@ import time as _time
 import xml.etree.ElementTree as _ET
 from .adb import RESOURCE_ROOT as _ADB_RESOURCE_ROOT
 from .adb import RUNTIME_ROOT as _ADB_RUNTIME_ROOT
+from .qq_account_skip import (
+    account_matches_skip, nickname_matches_skip_unambiguously,
+    normalize_skip_accounts, save_known_qq_accounts,
+)
 
 
 PROJECT_ROOT = _ADB_RUNTIME_ROOT
@@ -44,8 +48,8 @@ def _patch_fast_qq_finish_to_home():
                             lbl = _node_label(node)
                             if lbl and any(k in lbl for k in ("确定", "我知道了", "知道了")):
                                 bounds = _parse_bounds(str(node.attrib.get("bounds", "")))
-                                if bounds is not None:
-                                    cx, cy = (bounds[0] + bounds[2]) // 2, (bounds[1] + bounds[3]) // 2
+                                if _qq_valid_bounds(bounds):
+                                    cx, cy = _qq_center(bounds)
                                     self.log(f"QQ 切号后检测到下线通知，先点击确认关闭 ({cx},{cy})")
                                     self.client.tap(cx, cy)
                                     _time.sleep(1.0)
@@ -480,14 +484,13 @@ def _analyze_qq_auth_xml(xml_text):
             continue
         labels.append(label)
         bounds = _parse_bounds(str(node.attrib.get("bounds", "")))
-        if bounds is not None:
-            cx = (bounds[0] + bounds[2]) // 2
-            cy = (bounds[1] + bounds[3]) // 2
+        if _qq_valid_bounds(bounds):
+            cx, cy = _qq_center(bounds)
         else:
             cx = cy = None
         if label in _QQ_AUTH_BUTTON_LABELS and cx is not None:
             ready_buttons.append((cy, cx, bounds))
-        if any(k in label for k in ("确定", "我知道了", "知道了")) and cx is not None:
+        if label in ("确定", "我知道了", "知道了", "重新登录") and cx is not None:
             confirm_points.append((cx, cy))
 
     joined = " | ".join(labels)
@@ -503,6 +506,404 @@ def _analyze_qq_auth_xml(xml_text):
     if not labels or any(marker in joined for marker in _QQ_LOADING_MARKERS):
         return "loading", None
     return "unknown", None
+
+
+_QQ_HARD_AUTH_BLOCK_MARKERS = (
+    "请输入QQ号", "输入密码", "短信验证码", "安全验证", "拖动下方滑块", "滑动拼图", "密保验证", "设备锁",
+)
+
+
+def _qq_valid_bounds(bounds, width=None, height=None):
+    if not bounds:
+        return False
+    x1, y1, x2, y2 = bounds
+    return (0 <= x1 < x2 and 0 <= y1 < y2 and (width is None or x2 <= width)
+            and (height is None or y2 <= height))
+
+
+def _qq_center(bounds):
+    if _qq_valid_bounds(bounds):
+        return ((bounds[0] + bounds[2]) // 2, (bounds[1] + bounds[3]) // 2)
+    return None
+
+
+def _parse_qq_one_click_page(xml_text):
+    if (not xml_text or "一键登录" not in xml_text or "选择需要登录的账号" in xml_text
+            or any(m in xml_text for m in _QQ_HARD_AUTH_BLOCK_MARKERS)):
+        return None
+    try:
+        root = _ET.fromstring(xml_text)
+    except _ET.ParseError:
+        return None
+    login = switch = checkbox = None
+    checked = False
+    nickname = ""
+    captions = []
+    width, height = 1080, 2400
+    frame = root.find("node")
+    screen = _parse_bounds(frame.get("bounds")) if frame is not None and len(frame) else None
+    if screen and screen[:2] == (0, 0) and screen[3] > screen[2] >= 480:
+        width, height = screen[2:]
+    for node in root.iter("node"):
+        label = _node_label(node)
+        bounds = _parse_bounds(node.get("bounds"))
+        if label == "一键登录":
+            login = node
+        elif label == "切换账号":
+            switch = bounds
+        elif (node.get("class") == "android.widget.CheckBox" or node.get("checkable") == "true"
+              or node.get("content-desc") == "同意协议"):
+            if checkbox is None or node.get("content-desc") == "同意协议":
+                checkbox = bounds
+                checked = node.get("checked") == "true"
+        elif node.get("resource-id", "").endswith(":id/k9t"):
+            nickname = label
+        elif label and _qq_valid_bounds(bounds) and label not in ("返回", "关闭", "QQ", "头像"):
+            captions.append((bounds[3], label))
+    if login is None:
+        return None
+    if not nickname and _qq_valid_bounds(switch):
+        nickname = max((c for c in captions if c[0] <= switch[1]), default=(0, ""))[1]
+    button = _parse_bounds(login.get("bounds"))
+    scaled = (root.get("rotation") in ("1", "3") or not _qq_valid_bounds(checkbox, width, height)
+              or not _qq_valid_bounds(button, width, height) or button[2] - button[0] < 100
+              or not 30 <= button[3] - button[1] <= height * 0.2)
+    if not scaled and not _qq_valid_bounds(switch, width, height):
+        switch = None
+    return dict(nickname=nickname, login_bounds=button, switch_bounds=switch,
+                checkbox_bounds=checkbox, checkbox_checked=checked, is_freeform_scaled=scaled)
+
+
+def _parse_qq_login_account_picker(xml_text):
+    title = "选择需要登录的账号"
+    if not xml_text or title not in xml_text or any(m in xml_text for m in _QQ_HARD_AUTH_BLOCK_MARKERS):
+        return []
+    try:
+        root = _ET.fromstring(xml_text)
+    except _ET.ParseError:
+        return []
+    nodes = list(root.iter("node"))
+    headers = [n for n in nodes if title in _node_label(n)]
+    if not headers:
+        return []
+    top = (_parse_bounds(headers[0].get("bounds")) or (0, 0, 0, 0))[3]
+    rows = {}
+    # 由内向外取最小的独立账号行，不把整个弹窗当成一行。
+    for node in reversed(nodes):
+        bounds = _parse_bounds(node.get("bounds"))
+        if not _qq_valid_bounds(bounds) or bounds[1] < top:
+            continue
+        if not len(node) and node.get("clickable") != "true":
+            continue
+        labels = [_node_label(n) for n in node.iter("node") if _node_label(n) not in ("头像", "QQ头像")]
+        if len(set(_QQ_ID_PATTERN.findall(" ".join(labels)))) > 1:
+            continue
+        account = _parse_qq_identity(labels, "")
+        key = account["qq_id"]
+        if key and (key not in rows or (not rows[key]["nickname"] and account["nickname"])):
+            rows[key] = dict(account, bounds=bounds, center=_qq_center(bounds))
+    # 部分 UIAutomator 树将昵称、号码拍平成相邻节点。
+    fields = []
+    for node in nodes:
+        bounds = _parse_bounds(node.get("bounds"))
+        label = _node_label(node)
+        if (_qq_valid_bounds(bounds) and bounds[1] >= top and label
+                and label not in (title, "头像", "QQ头像", "切换账号", "取消")):
+            fields.append((bounds[1], bounds, label))
+    previous = None
+    for _, bounds, label in sorted(fields):
+        item = _parse_qq_identity([label], "")
+        key = item["qq_id"]
+        if not key:
+            previous = (bounds, label)
+            continue
+        if previous and 0 <= bounds[1] - previous[0][1] <= 120 and not item["nickname"]:
+            item = _parse_qq_identity([previous[1], label], "")
+        if key not in rows or not rows[key]["nickname"]:
+            area = rows.get(key, {}).get("bounds", bounds)
+            rows[key] = dict(item, bounds=area, center=_qq_center(area))
+        previous = None
+    return sorted(rows.values(), key=lambda a: a["bounds"][1])
+
+
+def _detect_floating_one_click_targets(image_path):
+    """在小米浮窗截图中找实心亮蓝按钮，再在相对区域找协议圆圈与切换蓝字。"""
+    from PIL import Image, ImageChops
+    try:
+        with Image.open(image_path) as source:
+            w, h = source.size
+            image = source.crop((0, 0, int(w * 0.55), h)).convert("RGB")
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    r, g, b = image.split()
+    mask = ImageChops.darker(r.point(lambda v: 255 if v < 50 else 0),
+                             g.point(lambda v: 255 if 110 <= v <= 200 else 0))
+    mask = ImageChops.darker(mask, b.point(lambda v: 255 if v > 210 else 0))
+    data = mask.tobytes()
+    # 先按行筛选，再按列排除左右零散的蓝色噪声和按钮内的文字空隙。
+    def bands(flags):
+        start = None
+        for i, on in enumerate(flags + [False]):
+            if on and start is None:
+                start = i
+            if not on and start is not None:
+                yield start, i
+                start = None
+
+    candidates = []
+    stride = image.width
+    lines = [data.count(b"\xff", y * stride, (y + 1) * stride) >= 100 for y in range(h)]
+    for y1, y2 in bands(lines):
+        bh = y2 - y1
+        if bh < 35 or y1 < bh or y2 + bh > h:
+            continue
+        columns = [data[x + y1 * stride:y2 * stride:stride].count(255) >= bh * 0.3 for x in range(stride)]
+        for x1, x2 in bands(columns):
+            bw = x2 - x1
+            if bw < 150 or not 2.2 <= bw / bh <= 10:
+                continue
+            area = mask.crop((x1, y1, x2, y2)).histogram()[255]
+            if area >= bw * bh * 0.65:
+                candidates.append((area, x1, y1, x2 - 1, y2 - 1))
+    if not candidates:
+        return None
+    _, x1, y1, x2, y2 = max(candidates)
+    bw, bh = x2 - x1, y2 - y1
+    cx = (x1 + x2) // 2
+    pixels = image.load()
+    def is_blue(x, y):
+        red, green, blue = pixels[x, y]
+        return blue >= 130 and blue - red > 70 and blue - green > 30
+
+    switch = (cx, y1 - int(bh * 0.74))
+    text = [(x, y) for y in range(max(0, y1 - int(bh * 1.4)), y1 - int(bh * 0.2))
+            for x in range(x1, x2) if is_blue(x, y)]
+    if len(text) >= 15:
+        xs, ys = zip(*text)
+        switch = ((min(xs) + max(xs)) // 2, (min(ys) + max(ys)) // 2)
+    check = (x1 + int(bw * 0.12), y2 + int(bh * 0.57))
+    ink = {(x, y) for y in range(y2 + int(bh * 0.25), y2 + bh + 1)
+           for x in range(x1, x1 + int(bw * 0.35)) if min(pixels[x, y]) < 228}
+    circles = []
+    while ink:
+        group = [ink.pop()]
+        for x, y in group:
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    p = x + dx, y + dy
+                    if p in ink:
+                        ink.remove(p)
+                        group.append(p)
+        xs, ys = zip(*group)
+        dx, dy = max(xs) - min(xs), max(ys) - min(ys)
+        if 0.17 * bh <= dx <= 0.45 * bh and 0.75 * dx <= dy <= 1.3 * dx:
+            point = (min(xs) + dx // 2, min(ys) + dy // 2)
+            distance = abs(point[0] - check[0]) + abs(point[1] - check[1])
+            if distance < bh * 0.35:
+                circles.append((distance, point))
+    if circles:
+        check = min(circles)[1]
+    radius = max(2, int(bh * 0.1))
+    blue_count = sum(is_blue(x, y) for x in range(check[0] - radius, check[0] + radius + 1)
+                     for y in range(check[1] - radius, check[1] + radius + 1))
+    return dict(login_point=(cx, (y1 + y2) // 2), checkbox_point=check,
+                checkbox_checked=blue_count > (radius * 2 + 1) ** 2 * 0.22, switch_point=switch)
+
+
+def _tap_qq_agreement_popup_if_any(runner, xml_text):
+    if not xml_text or not any(m in xml_text for m in ("服务协议", "隐私政策")):
+        return False
+    if any(m in xml_text for m in _QQ_HARD_AUTH_BLOCK_MARKERS):
+        return False
+    try:
+        nodes = _ui_nodes(xml_text)
+    except ScriptFormatError:
+        return False
+    for node in nodes:
+        if _node_label(node) in ("同意并继续", "同意并登录", "同意"):
+            point = _qq_center(_parse_bounds(node.get("bounds")))
+            if point:
+                runner.client.tap(*point)
+                runner.sleep_interruptible(0.8)
+                return True
+    return False
+
+
+def _qq_floating_targets(runner, screenshot_path):
+    path = runner._resolve_path(screenshot_path or "captures/qq_one_click.png")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    runner.client.screenshot(path)
+    return _detect_floating_one_click_targets(path)
+
+
+def _perform_qq_one_click_login_on_current_page(runner, info, *, screenshot_path=None):
+    if not info or getattr(runner, "dry_run", False) or getattr(runner, "_qq_read_only", False):
+        return False
+    if info["is_freeform_scaled"]:
+        targets = _qq_floating_targets(runner, screenshot_path)
+        if not targets:
+            return False
+        if not targets["checkbox_checked"]:
+            runner.client.tap(*targets["checkbox_point"])
+            runner.sleep_interruptible(0.6)
+        login = targets["login_point"]
+    else:
+        login = _qq_center(info["login_bounds"])
+        check = _qq_center(info["checkbox_bounds"])
+        if not login or not check:
+            return False
+        if not info["checkbox_checked"]:
+            runner.client.tap(*check)
+            runner.sleep_interruptible(0.6)
+            fresh = _parse_qq_one_click_page(_qq_ui_dump_xml(runner))
+            if not fresh or fresh["is_freeform_scaled"] or fresh["nickname"] != info["nickname"]:
+                return False
+            if not fresh["checkbox_checked"]:
+                runner.client.tap(*_qq_center(fresh["checkbox_bounds"]))
+                runner.sleep_interruptible(0.6)
+            login = _qq_center(fresh["login_bounds"])
+    runner.client.tap(*login)
+    runner.sleep_interruptible(1.0)
+    return True
+
+
+def _switch_account_on_one_click_page(runner, info, *, skip_keys, exclude_keys, known_accounts,
+                                      screenshot_path=None):
+    if not info or getattr(runner, "dry_run", False) or getattr(runner, "_qq_read_only", False):
+        return None
+    if info["is_freeform_scaled"]:
+        targets = _qq_floating_targets(runner, screenshot_path)
+        point = targets and targets["switch_point"]
+    else:
+        point = _qq_center(info["switch_bounds"])
+    if not point:
+        return None
+    runner.client.tap(*point)
+    runner.sleep_interruptible(1.2)
+    accounts = _parse_qq_login_account_picker(_qq_ui_dump_xml(runner))
+    if not accounts:
+        return None
+    runner._qq_known_accounts = save_known_qq_accounts(list(known_accounts or []) + accounts)
+    eligible = [a for a in accounts if not account_matches_skip(a, skip_keys)]
+    if not eligible:
+        runner._qq_blocked_picker_accounts = accounts
+        return None
+    chosen = next((a for a in eligible if not account_matches_skip(a, exclude_keys)), eligible[0])
+    runner.client.tap(*chosen["center"])
+    runner.sleep_interruptible(1.0)
+    page = _parse_qq_one_click_page(_qq_ui_dump_xml(runner))
+    if not page or (chosen["nickname"] and page["nickname"] != chosen["nickname"]):
+        return None  # 列表没有消失或账号尚未切换，不能沿用原账号点击登录。
+    if nickname_matches_skip_unambiguously(page["nickname"], skip_keys, runner._qq_known_accounts):
+        return None
+    if _perform_qq_one_click_login_on_current_page(runner, page, screenshot_path=screenshot_path):
+        return chosen
+    return None
+
+
+def _qq_skip_set(runner, step=None):
+    return (set(normalize_skip_accounts(getattr(runner, "_qq_skip_keys", None)))
+            | set(normalize_skip_accounts((step or {}).get("skip_keys"))))
+
+
+def _wait_qq_messages(runner):
+    """最多等待 12 秒，保留最后一页供切换登录或安全回退。"""
+    deadline = _time.monotonic() + 12.0
+    xml = ""
+    agreement_tapped = False
+    for _ in range(16):
+        runner.check_cancelled()
+        if _time.monotonic() >= deadline:
+            break
+        xml = _qq_ui_dump_xml(runner)
+        if any(m in xml for m in _QQ_HARD_AUTH_BLOCK_MARKERS):
+            break
+        if not agreement_tapped and _tap_qq_agreement_popup_if_any(runner, xml):
+            agreement_tapped = True
+            continue
+        try:
+            cancel = _qq_security_prompt_cancel_point(xml) if xml else None
+            if cancel and min(cancel) > 0:
+                runner.client.tap(*cancel)
+            elif xml and _is_qq_messages_page(xml):
+                return True, xml
+        except ScriptFormatError:
+            pass
+        runner.sleep_interruptible(0.8)
+    return False, xml
+
+
+def _recover_qq_one_click(runner, xml, step):
+    """切号入口共用；只走已有账号的一键登录，不在密码或验证界面尝试点击。"""
+    state, point = _analyze_qq_auth_xml(xml)
+    if state == "offline":
+        if not point or getattr(runner, "_qq_read_only", False):
+            raise StepVerificationError("QQ 下线通知，无法读取账号")
+        runner.client.tap(*point)
+        runner.sleep_interruptible(1.2)
+        for _ in range(6):
+            xml = _qq_ui_dump_xml(runner)
+            state, _ = _analyze_qq_auth_xml(xml)
+            if state == "offline":
+                raise StepVerificationError("QQ 下线通知仍未关闭")
+            if xml and state != "loading":
+                break
+            runner.sleep_interruptible(0.6)
+        else:
+            raise StepVerificationError("QQ 下线通知关闭后未能识别页面")
+    info = _parse_qq_one_click_page(xml)
+    if not info:
+        if (state == "logged_out" or any(m in xml for m in _QQ_HARD_AUTH_BLOCK_MARKERS)) and "账号管理" not in xml:
+            raise StepVerificationError("QQ 未登录，需手动完成密码或安全验证")
+        return False
+    if getattr(runner, "_qq_read_only", False):
+        raise StepVerificationError("QQ 未登录，只读刷新不会自动登录或切换账号")
+    skip = _qq_skip_set(runner, step)
+    exclude = set(normalize_skip_accounts(getattr(runner, "_qq_exclude_keys", None)))
+    exclude.update(normalize_skip_accounts((step or {}).get("exclude_keys")))
+    known = getattr(runner, "_qq_known_accounts", None)
+    name = info["nickname"]
+    if not nickname_matches_skip_unambiguously(name, skip, known):
+        if _perform_qq_one_click_login_on_current_page(runner, info):
+            ok, last = _wait_qq_messages(runner)
+            if ok:
+                return True
+            info = _parse_qq_one_click_page(last)
+            if not info:
+                runner.client.keyevent("BACK")
+                runner.sleep_interruptible(1.0)
+                info = _parse_qq_one_click_page(_qq_ui_dump_xml(runner))
+        # 保底不再重复提交刚刚登录失败的账号。
+        if name:
+            skip = skip | {name}
+    if info:
+        chosen = _switch_account_on_one_click_page(runner, info, skip_keys=skip,
+                                                    exclude_keys=exclude, known_accounts=known)
+        if chosen and _wait_qq_messages(runner)[0]:
+            runner._qq_recovered_target = chosen
+            return True
+    raise StepVerificationError("QQ 一键登录未能进入消息首页，未找到可安全登录的其它账号或需要验证")
+
+
+def _patch_qq_one_click_recovery():
+    original = ScriptRunner._open_qq_side_panel
+
+    def open_panel(self, step=None):
+        if getattr(self, "dry_run", False):
+            return original(self, step)
+        recovered = _recover_qq_one_click(self, _qq_ui_dump_xml(self), step)
+        try:
+            return original(self, step)
+        except (StepVerificationError, ScriptFormatError):
+            if recovered or not _recover_qq_one_click(self, _qq_ui_dump_xml(self), step):
+                raise
+            return original(self, step)
+
+    ScriptRunner._open_qq_side_panel = open_panel
+
+
+_patch_qq_one_click_recovery()
+del _patch_qq_one_click_recovery
 
 
 def _perform_qq_authorize_tap(runner, x, y, label, ready_timeout=10.0):
@@ -524,6 +925,8 @@ def _perform_qq_authorize_tap(runner, x, y, label, ready_timeout=10.0):
     deadline = _time.monotonic() + max(2.0, float(ready_timeout))
     last_loading_log = 0.0
     unknown_hits = 0
+    offline_handled = agreement_handled = False
+    one_click_attempts = 0
     fallback_point = (int(x), int(y)) if (x or y) else None
     for _poll in range(20):
         if _time.monotonic() >= deadline:
@@ -537,17 +940,39 @@ def _perform_qq_authorize_tap(runner, x, y, label, ready_timeout=10.0):
         xml_text = _qq_ui_dump_xml(runner, "/sdcard/codex_qq_auth.xml")
         state, point = _analyze_qq_auth_xml(xml_text)
         if state == "offline":
-            if point:
-                runner.client.tap(int(point[0]), int(point[1]))
-            raise StepVerificationError(
-                "QQ 授权页弹出“下线通知”，当前 QQ 账号已被其它设备顶下线，无法自动授权"
-            )
+            if offline_handled or not point:
+                raise StepVerificationError("QQ 授权页下线通知无法关闭，当前 QQ 账号已被其它设备顶下线")
+            offline_handled = True
+            runner.client.tap(*point)
+            runner.sleep_interruptible(1.2)
+            continue
+        if any(m in xml_text for m in _QQ_HARD_AUTH_BLOCK_MARKERS):
+            raise StepVerificationError("QQ 未登录，需要验证码、密码或安全验证，停止自动授权")
+        if one_click_attempts and not agreement_handled and _tap_qq_agreement_popup_if_any(runner, xml_text):
+            agreement_handled = True
+            continue
+        info = _parse_qq_one_click_page(xml_text)
+        if info:
+            if one_click_attempts:
+                raise StepVerificationError("QQ 一键登录已尝试一次，仍未登录，停止重复授权")
+            nickname = info["nickname"]
+            skip = _qq_skip_set(runner)
+            if skip and nickname_matches_skip_unambiguously(nickname, skip, getattr(runner, "_qq_known_accounts", None)):
+                raise StepVerificationError(f"QQ 一键登录页账号 {nickname} 已在跳过名单中，跳过授权交由切号阶段切换")
+            if not _perform_qq_one_click_login_on_current_page(
+                    runner, info, screenshot_path="captures/qq_one_click_auth.png"):
+                raise StepVerificationError("QQ 一键登录无法确认协议框或按钮位置，停止授权")
+            one_click_attempts += 1
+            deadline = max(deadline, _time.monotonic() + 14.0)
+            continue
         if state == "logged_out":
             raise StepVerificationError(
                 "QQ 授权页停在未登录/一键登录/密码登录界面（未登录或需要验证码），无法自动完成授权"
             )
         if state == "ready":
             target = point if (point and point[1] >= 200) else fallback_point
+            if (one_click_attempts or offline_handled) and target != point:
+                raise StepVerificationError("QQ 下线恢复后授权坐标异常，停止点击")
             if target is None:
                 raise StepVerificationError(f"{label}: 缺少授权按钮坐标")
             runner.client.tap(int(target[0]), int(target[1]))
@@ -561,7 +986,7 @@ def _perform_qq_authorize_tap(runner, x, y, label, ready_timeout=10.0):
             runner.sleep_interruptible(1.0)
             continue
         unknown_hits += 1
-        if unknown_hits >= 2 and xml_text:
+        if unknown_hits >= 2 and xml_text and not (one_click_attempts or offline_handled):
             break
         runner.sleep_interruptible(0.8)
 
@@ -569,6 +994,8 @@ def _perform_qq_authorize_tap(runner, x, y, label, ready_timeout=10.0):
     if current == dfm:
         runner.log(f"{label}: 已回到游戏，无需点击授权")
         return False
+    if one_click_attempts or offline_handled:
+        raise StepVerificationError("QQ 下线恢复后未确认授权页面，停止点击")
     if fallback_point is None:
         raise StepVerificationError(f"{label}: 未检测到“同意”按钮且缺少备用坐标")
     runner.log(f"{label}: 未检测到未登录拦截，按配置坐标点击 {fallback_point[0]},{fallback_point[1]}")
@@ -682,7 +1109,7 @@ def _patch_wait_foreground_package_action():
                 )
                 try:
                     rescued = _recover_delta_login(self, recover)
-                except ScriptCancelled:
+                except (ScriptCancelled, StepVerificationError):
                     raise
                 except Exception as exc:
                     rescued = False
@@ -921,7 +1348,7 @@ def _patch_wait_foreground_package_action():
     ScriptRunner._dismiss_delta_force_start_popup = dismiss_start_popup_robust
 
     def tap_qq_authorize(self, step):
-        """QQ 授权点击：等待加载完成，识别“同意”，遇到一键登录/输密码立即报错止损。"""
+        """等待授权，允许一次下线恢复，遇到密码或验证页面立即停止。"""
         x = int(step.get("x", 0))
         y = int(step.get("y", 0))
         label = step.get("note") or "点击 QQ 授权"
@@ -1666,7 +2093,7 @@ def _extract_qq_account_state(xml_text):
         row_map.setdefault(bounds, []).append(node)
 
     sorted_bounds = sorted(row_map.keys(), key=lambda b: (b[1], b[0]))
-    if not sorted_bounds:
+    if not sorted_bounds and not boundary_tops:
         raise ScriptFormatError("未识别到“账号管理”下的可点击账号行")
 
     node_records = []
@@ -1771,6 +2198,8 @@ def _extract_qq_account_state(xml_text):
                 parsed["bounds"] = None
                 current = parsed
 
+    if not switchable and not (current and current.get("qq_id")):
+        raise ScriptFormatError("未识别到完整的 QQ 账号行")
     roster = ([current] if current is not None else []) + switchable
     return {
         "current": current,
@@ -1800,39 +2229,6 @@ def _patch_qq_account_management_resilience():
     3. 识别停在 QQ 登录页时快速报错；
     4. 解析所有账号昵称与 QQ 号，支持按 exclude_keys / target_key 精准切换，避免失败轮次导致漏号。
     """
-    confirm_labels = ("确定", "我知道了", "知道了", "重新登录")
-
-    def _dismiss_qq_offline_notice(self, xml_text=""):
-        if not xml_text:
-            xml_text = _qq_ui_dump_xml(self, "/sdcard/codex_qq_offline_notice.xml")
-        if not xml_text:
-            return False
-        try:
-            nodes = _ui_nodes(xml_text)
-        except Exception:
-            return False
-
-        texts = [label for node in nodes if (label := _node_label(node))]
-        joined = " | ".join(texts)
-        if not any(marker in joined for marker in _QQ_OFFLINE_MARKERS):
-            return False
-
-        point = None
-        for node in nodes:
-            label = _node_label(node)
-            if not label or not any(name in label for name in confirm_labels):
-                continue
-            bounds = _parse_bounds(str(node.attrib.get("bounds", "")))
-            if bounds is not None:
-                point = ((bounds[0] + bounds[2]) // 2, (bounds[1] + bounds[3]) // 2)
-                break
-        if point is None:
-            self.log("QQ 下线通知: 识别到弹窗但没找到“确定”按钮，跳过")
-            return False
-        self.log(f"QQ 下线通知: 检测到 QQ 已被其它设备顶下线，先点“确定”关掉弹窗 {point}")
-        self.client.tap(int(point[0]), int(point[1]))
-        _time.sleep(1.5)
-        return True
 
     def _qq_account_state(self, step):
         timeout = float((step or {}).get("wait_timeout", 14.0)) if isinstance(step, dict) else 14.0
@@ -1843,13 +2239,27 @@ def _patch_qq_account_management_resilience():
         dynamic_sec_tapped = False
         logged_waiting = False
         max_polls = 20
+        recovered = offline_handled = False
 
         for _poll in range(max_polls):
             self.check_cancelled()
             xml_text = _qq_ui_dump_xml(self, "/sdcard/codex_qq_account_security.xml")
-            if xml_text and _dismiss_qq_offline_notice(self, xml_text):
+            auth_state, point = _analyze_qq_auth_xml(xml_text)
+            if auth_state == "offline":
+                if offline_handled or getattr(self, "_qq_read_only", False) or not point:
+                    raise StepVerificationError("QQ 下线通知，无法读取账号")
+                self.client.tap(*point)
                 self.sleep_interruptible(1.2)
+                offline_handled = True
                 continue
+            if "账号管理" not in xml_text and ("一键登录" in xml_text or any(m in xml_text for m in _QQ_HARD_AUTH_BLOCK_MARKERS)):
+                if recovered:
+                    raise StepVerificationError("QQ 一键登录后仍未能打开账号管理")
+                if _recover_qq_one_click(self, xml_text, step):
+                    recovered = True
+                    self._open_qq_account_security_from_messages(step)
+                    deadline = _time.monotonic() + max(3.0, timeout)
+                    continue
 
             cancel_point = None
             if xml_text:
@@ -1878,10 +2288,9 @@ def _patch_qq_account_management_resilience():
                             self.log("当前在 QQ 消息界面，重新进入账号与安全")
                             self._open_qq_account_security_from_messages(step)
                             continue
-                    except Exception:
+                    except ScriptFormatError:
                         pass
 
-                    auth_state, _ = _analyze_qq_auth_xml(xml_text)
                     if auth_state == "logged_out":
                         logged_out_hits += 1
                         if logged_out_hits >= 2:
@@ -1917,12 +2326,13 @@ def _patch_qq_account_management_resilience():
 
     def _qq_last_account_point_smart(self, step):
         total_accounts = _qq_total_accounts(step) if isinstance(step, dict) else None
-        if total_accounts is not None and total_accounts - 1 == 0:
+        skip_keys = _qq_skip_set(self, step)
+        if total_accounts == 1 and not skip_keys:
             self.log("QQ 总账号数为 1，当前账号已是唯一账号，不执行 QQ 切换")
             return None
 
-        state = _qq_account_state(self, step)
-        switchable = state["switchable"]
+        state = self._qq_account_state(step)
+        switchable = [a for a in state["switchable"] if not account_matches_skip(a, skip_keys)]
         rows = [item["bounds"] for item in switchable]
         current = state.get("current")
         cur_label = (current or {}).get("label") or "未知当前账号"
@@ -1931,11 +2341,12 @@ def _patch_qq_account_management_resilience():
 
         target_key = str(step.get("target_key") or "").strip() if isinstance(step, dict) else ""
         exclude_raw = step.get("exclude_keys") if isinstance(step, dict) else None
-        exclude_keys = {str(item).strip() for item in (exclude_raw or []) if str(item).strip()}
+        exclude_keys = set(normalize_skip_accounts(exclude_raw))
+        exclude_keys.update(normalize_skip_accounts(getattr(self, "_qq_exclude_keys", None)))
 
         chosen = None
         if target_key:
-            if current is not None and target_key in _account_identifiers(current):
+            if target_key in _account_identifiers(current) and not account_matches_skip(current, skip_keys):
                 state["selected_target"] = current
                 self.log(f"目标账号 {cur_label} 已是当前登录账号，无需切换")
                 return None
@@ -1949,8 +2360,18 @@ def _patch_qq_account_management_resilience():
                 self.log(f"按指定目标切换到账号: {chosen['label']}（第 {chosen['index']} 个可切换账号）")
                 return (cx, cy, chosen["index"])
 
+        recovered = getattr(self, "_qq_recovered_target", None)
+        if (recovered and _account_identifiers(recovered) & _account_identifiers(current)
+                and not account_matches_skip(current, skip_keys | exclude_keys)):
+            # 进侧栏之前已经切到待执行号，不要再点下一行导致漏号。
+            state["selected_target"] = current
+            state["switched_during_login"] = True
+            self._qq_recovered_target = None
+            return None
+        if not switchable:
+            raise StepVerificationError("QQ 过滤跳过名单后无可切换账号")
         if exclude_keys:
-            candidates = [item for item in switchable if not (_account_identifiers(item) & exclude_keys)]
+            candidates = [item for item in switchable if not account_matches_skip(item, exclude_keys)]
             if candidates:
                 chosen = candidates[-1]
                 state["selected_target"] = chosen
@@ -1963,6 +2384,8 @@ def _patch_qq_account_management_resilience():
 
         target_index = (total_accounts - 1) if total_accounts is not None else None
         index = target_index or len(rows)
+        if skip_keys:
+            index = min(len(rows), max(1, index))
         if len(rows) < index:
             raise ScriptFormatError(
                 f"QQ 总账号数配置为 {total_accounts}，需要 {index} 个可切换账号行，但当前只识别到 {len(rows)} 个"
@@ -1979,7 +2402,7 @@ def _patch_qq_account_management_resilience():
             self.log(
                 f"识别到 {len(rows)} 个可切换 QQ 账号行（当前登录账号不参与切换），准备点击: {chosen['label']}"
             )
-        return ((x1 + x2) // 2, (y1 + y2) // 2, index)
+        return ((x1 + x2) // 2, (y1 + y2) // 2, chosen["index"])
 
     ScriptRunner._qq_account_state = _qq_account_state
     ScriptRunner._qq_account_rows = _qq_account_rows_resilient
@@ -2104,7 +2527,7 @@ def _patch_login_page_retry_loop():
                     if delta_force_login_page_point(check_path) is None:
                         self.log("登录页自愈: 已重新登录并回到游戏")
                         return True
-            except ScriptCancelled:
+            except (ScriptCancelled, StepVerificationError):
                 raise
             except Exception as exc:
                 self.log(f"登录页自愈第 {attempt} 次出错: {exc}")
@@ -2121,7 +2544,7 @@ def _patch_login_page_retry_loop():
         if not getattr(self, "dry_run", False) and action == "tap" and "点击开始游戏" in note:
             try:
                 _ensure_logged_in_with_retry(self, step)
-            except ScriptCancelled:
+            except (ScriptCancelled, StepVerificationError):
                 raise
             except Exception as exc:
                 self.log(f"登录态检查出错（不影响主流程）: {exc}")

@@ -194,8 +194,13 @@ def format_finish_interval_hours(hours: Any, minutes: Any = 0) -> str:
 
 
 def normalize_schedule_config(config: dict[str, Any]) -> dict[str, Any]:
+    from .qq_account_skip import normalize_skip_accounts
+
     source = config if isinstance(config, dict) else {}
+    workflow = source.get("workflow")
+    skip = normalize_skip_accounts(workflow.get("qq_skip_accounts") if isinstance(workflow, dict) else [])
     normalized = _ORIGINAL_NORMALIZE_SCHEDULE_CONFIG(source)
+    normalized["workflow"]["qq_skip_accounts"] = skip
     mode = _schedule_mode(source)
     normalized["mode"] = mode
     normalized["interval_hours"] = _parse_finish_interval_hours(source.get("interval_hours"))

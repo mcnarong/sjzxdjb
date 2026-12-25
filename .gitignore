@@ -3,6 +3,8 @@ gitee_token.txt
 activation.dat
 revocation_cache.dat
 wireless_adb.json
+qq_accounts_cache.json
+qq_accounts_cache.json.*.tmp
 
 # 编译临时与打包输出
 build/

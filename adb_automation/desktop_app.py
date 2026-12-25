@@ -3968,7 +3968,7 @@ def _patch_preflight_before_actions():
                 serial=preflight_serial,
                 connection_mode=preflight_mode,
                 workflow_config=preflight_config,
-                auto_fix=True,
+                auto_fix=name != "读取手机账号",
             )
             for line in result.lines():
                 self._log(line)
@@ -4193,3 +4193,172 @@ def launch(*args, **kwargs):
     if not ensure_license_tk():
         return None
     return _desktop_launch(*args, **kwargs)
+
+
+def _patch_qq_skip_accounts_ui():
+    from .qq_account_skip import (
+        format_skip_summary, load_known_qq_accounts, normalize_skip_accounts,
+        save_known_qq_accounts,
+    )
+
+    original_init = DesktopApp.__init__
+    original_content = DesktopApp._build_content
+    original_full = DesktopApp._page_full
+    original_options = DesktopApp._options
+    original_config = DesktopApp._schedule_config
+    original_worker = DesktopApp._run_worker
+
+    def skip_keys(self):
+        checked = [key for key, var in self._qq_skip_vars.items() if var.get()]
+        return normalize_skip_accounts(checked + normalize_skip_accounts(self._qq_skip_manual.get()))
+
+    def update_summary(self):
+        summary = format_skip_summary(skip_keys(self), self._qq_known)
+        self._qq_skip_summary.set("跳过账号：" + (summary if len(summary) <= 20 else summary[:19] + "…"))
+
+    def draw_accounts(self):
+        grid = self._qq_skip_grid
+        if grid is None or not grid.winfo_exists():
+            return
+        for child in grid.winfo_children():
+            child.destroy()
+        if not self._qq_known:
+            ttk.Label(grid, text="暂无已知账号，请先读取手机账号", style="Hint.TLabel").grid(sticky="w")
+        for index, account in enumerate(self._qq_known):
+            key = account["key"]
+            nickname, number = account.get("nickname"), account.get("qq_id")
+            label = f"{nickname}({number})" if nickname and number else nickname or number or key
+            ttk.Checkbutton(
+                grid, text=label, variable=self._qq_skip_vars[key], command=lambda: update_summary(self),
+            ).grid(row=index // 2, column=index % 2, sticky="w", padx=(0, 8), pady=3)
+
+    def refresh_accounts(self, accounts=None, selected=None):
+        if selected is None:
+            selected = skip_keys(self)
+        if accounts is None:
+            accounts = load_known_qq_accounts()
+        known = {item["key"]: item for item in accounts if item.get("key")}
+        self._qq_known = list(known.values())
+        self._qq_skip_vars = {key: tk.BooleanVar(master=self.root, value=key in selected) for key in known}
+        # Keep aliases and missing accounts verbatim: a shared nickname is not a unique ID.
+        self._qq_skip_manual.set(", ".join(key for key in selected if key not in known))
+        draw_accounts(self)
+
+    def init_with_skip(self, root):
+        self.root = root
+        self._qq_skip_grid = None
+        self._qq_skip_manual = tk.StringVar(master=root)
+        self._qq_skip_summary = tk.StringVar(master=root)
+        self._qq_skip_manual.trace_add("write", lambda *_: update_summary(self))
+        workflow = self._load_config_safely().get("workflow") or {}
+        refresh_accounts(self, selected=normalize_skip_accounts(workflow.get("qq_skip_accounts")))
+        original_init(self, root)
+
+    def content_with_skip(self, parent):
+        original_content(self, parent)
+        ttk.Label(self.preview_label.master, textvariable=self._qq_skip_summary, width=1, style="Hint.TLabel").grid(
+            row=9, column=0, sticky="ew", pady=(8, 0),
+        )
+
+    def clear_skip(self):
+        for var in self._qq_skip_vars.values():
+            var.set(False)
+        self._qq_skip_manual.set("")
+
+    def full_with_skip(self, parent):
+        original_full(self, parent)
+        card = self._form(parent)
+        ttk.Label(card, text="跳过指定账号（手动与定时通用）", style="Section.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w",
+        )
+        grid = self._qq_skip_grid = ttk.Frame(card, style="Surface.TFrame")
+        grid.grid(row=1, column=0, columnspan=2, sticky="ew", pady=8)
+        for column in (0, 1):
+            grid.grid_columnconfigure(column, weight=1, uniform="account")
+        draw_accounts(self)
+        actions = ttk.Frame(card, style="Surface.TFrame")
+        actions.grid(row=2, column=0, columnspan=2, sticky="w")
+        self._button(actions, "读取手机账号", lambda: read_accounts(self)).pack(side="left", padx=(0, 8))
+        self._button(actions, "清空跳过", lambda: clear_skip(self)).pack(side="left")
+        ttk.Label(card, text="手动补充跳过（QQ号或昵称，逗号隔开）", style="Hint.TLabel").grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(10, 4),
+        )
+        ttk.Entry(card, textvariable=self._qq_skip_manual).grid(row=4, column=0, columnspan=2, sticky="ew")
+
+    def options_with_skip(self):
+        options = original_options(self)
+        options.qq_skip_accounts = skip_keys(self)
+        return options
+
+    def config_with_skip(self):
+        config = original_config(self)
+        config.setdefault("workflow", {})["qq_skip_accounts"] = skip_keys(self)
+        return config
+
+    def open_accounts(self, logger, read_only):
+        workflow = self._workflow(logger)
+        if read_only:
+            workflow.options.qq_screenshots = False
+        payload = workflow.build_qq_switch_account_payload(include_select=False)
+        runner = workflow._runner(verify_each_step=True)
+        runner._qq_read_only = read_only
+        if read_only:
+            runner.manual_intervention = None
+        runner._qq_skip_keys = set(workflow.options.qq_skip_accounts)
+        runner._qq_known_accounts = load_known_qq_accounts()
+        screen = payload["screen"]
+        runner.dry_run_size = (int(screen["dry_run_width"]), int(screen["dry_run_height"]))
+        try:
+            runner.run_steps(payload["steps"])
+            try:
+                state = getattr(runner, "last_qq_account_state", None) or runner._qq_account_state({})
+                accounts = state.get("roster") or []
+                if not accounts:
+                    raise ValueError("未识别到 QQ 账号")
+                known = save_known_qq_accounts(accounts)
+                logger.log(f"已读取 QQ 账号：{len(accounts)} 个")
+                return known
+            except Exception:
+                if read_only or self.stop_event.is_set():
+                    raise
+                logger.log("已打开 QQ 账号列表，但未能更新账号缓存")
+        finally:
+            if read_only:
+                workflow.client.keyevent("HOME")
+
+    def read_accounts(self):
+        self._reload_device_profiles()
+        previous = self._preflight_required
+        self._preflight_required = True
+        try:
+            return self._run_worker("读取手机账号", lambda logger: open_accounts(self, logger, True))
+        finally:
+            self._preflight_required = previous
+
+    def worker_with_refresh(self, name, target):
+        # Wrap before preflight/wireless dispatch so delayed starts keep the same callback.
+        if name not in ("打开QQ账号列表", "完整流程", "读取手机账号"):
+            return original_worker(self, name, target)
+
+        def run(logger):
+            known = None
+            try:
+                if name == "完整流程":
+                    return target(logger)
+                known = open_accounts(self, logger, False) if name == "打开QQ账号列表" else target(logger)
+            finally:
+                with _suppress(Exception):
+                    self.root.after(0, refresh_accounts, self, known)
+
+        return original_worker(self, name, run)
+
+    DesktopApp.__init__ = init_with_skip
+    DesktopApp._build_content = content_with_skip
+    DesktopApp._page_full = full_with_skip
+    DesktopApp._options = options_with_skip
+    DesktopApp._schedule_config = config_with_skip
+    DesktopApp._run_worker = worker_with_refresh
+
+
+_patch_qq_skip_accounts_ui()
+del _patch_qq_skip_accounts_ui
