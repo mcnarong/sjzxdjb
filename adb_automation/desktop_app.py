@@ -4196,8 +4196,9 @@ def launch(*args, **kwargs):
 
 
 def _patch_qq_skip_accounts_ui():
+    from . import balance_monitor, qq_account_skip
     from .qq_account_skip import (
-        format_skip_summary, load_known_qq_accounts, normalize_skip_accounts,
+        format_skip_summary, normalize_skip_accounts,
         save_known_qq_accounts,
     )
 
@@ -4216,7 +4217,40 @@ def _patch_qq_skip_accounts_ui():
         summary = format_skip_summary(skip_keys(self), self._qq_known)
         self._qq_skip_summary.set("跳过账号：" + (summary if len(summary) <= 20 else summary[:19] + "…"))
 
+    def warn_wan(self):
+        var = vars(self).get("_balance_warn_wan_var")
+        if var is None:
+            return balance_monitor.DEFAULT_BALANCE_WARN_WAN
+        return balance_monitor.normalize_balance_warn_wan(var.get())
+
     def draw_accounts(self):
+        threshold = warn_wan(self)
+        labels = {}
+        recorded = low = 0
+        for account in self._qq_known:
+            key = account["key"]
+            nickname, number = account.get("nickname"), account.get("qq_id")
+            label = f"{nickname}({number})" if nickname and number else nickname or number or key
+            record = self._account_balances.get(number) or self._account_balances.get(key) or {}
+            amount = record.get("amount")
+            display = "未读余额"
+            if amount is not None:
+                recorded += 1
+                display = balance_monitor.format_balance_wan(amount)
+                if balance_monitor.is_balance_low(amount, threshold):
+                    low += 1
+                    label = "⚠️ " + label
+            labels[key] = f"{label} · {display}"
+        if not recorded:
+            status = "暂无余额记录"
+        elif not threshold:
+            status = "低余额预警已关闭"
+        elif low:
+            status = f"⚠️ {low}个号低于{threshold}万"
+        else:
+            status = "余额正常"
+        self._balance_summary.set(status)
+
         grid = self._qq_skip_grid
         if grid is None or not grid.winfo_exists():
             return
@@ -4224,10 +4258,7 @@ def _patch_qq_skip_accounts_ui():
             child.destroy()
         if not self._qq_known:
             ttk.Label(grid, text="暂无已知账号，请先读取手机账号", style="Hint.TLabel").grid(sticky="w")
-        for index, account in enumerate(self._qq_known):
-            key = account["key"]
-            nickname, number = account.get("nickname"), account.get("qq_id")
-            label = f"{nickname}({number})" if nickname and number else nickname or number or key
+        for index, (key, label) in enumerate(labels.items()):
             ttk.Checkbutton(
                 grid, text=label, variable=self._qq_skip_vars[key], command=lambda: update_summary(self),
             ).grid(row=index // 2, column=index % 2, sticky="w", padx=(0, 8), pady=3)
@@ -4236,7 +4267,8 @@ def _patch_qq_skip_accounts_ui():
         if selected is None:
             selected = skip_keys(self)
         if accounts is None:
-            accounts = load_known_qq_accounts()
+            accounts = qq_account_skip.load_known_qq_accounts()
+        self._account_balances = balance_monitor.load_account_balances()
         known = {item["key"]: item for item in accounts if item.get("key")}
         self._qq_known = list(known.values())
         self._qq_skip_vars = {key: tk.BooleanVar(master=self.root, value=key in selected) for key in known}
@@ -4251,6 +4283,11 @@ def _patch_qq_skip_accounts_ui():
         self._qq_skip_summary = tk.StringVar(master=root)
         self._qq_skip_manual.trace_add("write", lambda *_: update_summary(self))
         workflow = self._load_config_safely().get("workflow") or {}
+        self._balance_summary = tk.StringVar(master=root)
+        self._balance_warn_wan_var = tk.StringVar(
+            master=root, value=balance_monitor.normalize_balance_warn_wan(workflow.get("balance_warn_wan")),
+        )
+        self._balance_warn_wan_var.trace_add("write", lambda *_: draw_accounts(self))
         refresh_accounts(self, selected=normalize_skip_accounts(workflow.get("qq_skip_accounts")))
         original_init(self, root)
 
@@ -4258,6 +4295,9 @@ def _patch_qq_skip_accounts_ui():
         original_content(self, parent)
         ttk.Label(self.preview_label.master, textvariable=self._qq_skip_summary, width=1, style="Hint.TLabel").grid(
             row=9, column=0, sticky="ew", pady=(8, 0),
+        )
+        ttk.Label(self.preview_label.master, textvariable=self._balance_summary, width=1, style="Hint.TLabel").grid(
+            row=10, column=0, sticky="ew", pady=(4, 0),
         )
 
     def clear_skip(self):
@@ -4285,14 +4325,22 @@ def _patch_qq_skip_accounts_ui():
         )
         ttk.Entry(card, textvariable=self._qq_skip_manual).grid(row=4, column=0, columnspan=2, sticky="ew")
 
+        ttk.Label(card, text="低余额预警线（万哈夫币，0为关闭）", style="Hint.TLabel").grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(10, 4),
+        )
+        ttk.Entry(card, textvariable=self._balance_warn_wan_var, width=12).grid(row=6, column=0, sticky="w")
+
     def options_with_skip(self):
         options = original_options(self)
         options.qq_skip_accounts = skip_keys(self)
+        options.balance_warn_wan = warn_wan(self)
         return options
 
     def config_with_skip(self):
         config = original_config(self)
-        config.setdefault("workflow", {})["qq_skip_accounts"] = skip_keys(self)
+        workflow = config.setdefault("workflow", {})
+        workflow["qq_skip_accounts"] = skip_keys(self)
+        workflow["balance_warn_wan"] = warn_wan(self)
         return config
 
     def open_accounts(self, logger, read_only):
@@ -4305,7 +4353,7 @@ def _patch_qq_skip_accounts_ui():
         if read_only:
             runner.manual_intervention = None
         runner._qq_skip_keys = set(workflow.options.qq_skip_accounts)
-        runner._qq_known_accounts = load_known_qq_accounts()
+        runner._qq_known_accounts = qq_account_skip.load_known_qq_accounts()
         screen = payload["screen"]
         runner.dry_run_size = (int(screen["dry_run_width"]), int(screen["dry_run_height"]))
         try:
@@ -4337,13 +4385,14 @@ def _patch_qq_skip_accounts_ui():
 
     def worker_with_refresh(self, name, target):
         # Wrap before preflight/wireless dispatch so delayed starts keep the same callback.
-        if name not in ("打开QQ账号列表", "完整流程", "读取手机账号"):
+        flow_tasks = ("完整流程", "三角洲制作")
+        if name not in (*flow_tasks, "打开QQ账号列表", "读取手机账号"):
             return original_worker(self, name, target)
 
         def run(logger):
             known = None
             try:
-                if name == "完整流程":
+                if name in flow_tasks:
                     return target(logger)
                 known = open_accounts(self, logger, False) if name == "打开QQ账号列表" else target(logger)
             finally:

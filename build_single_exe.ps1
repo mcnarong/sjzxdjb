@@ -57,6 +57,7 @@ $PreservedFiles = @(
   "power_control.json",
   "schedule_config.json",
   "qq_accounts_cache.json",
+  "account_balances.json",
   "activation.dat",
   "revocation_cache.dat"
 )
@@ -103,6 +104,7 @@ Invoke-Checked "py" @(
   "--specpath", "build_single",
   "--icon", "$IconPath",
   "--hidden-import", "adb_automation.adb",
+  "--hidden-import", "adb_automation.balance_monitor",
   "--hidden-import", "adb_automation.calibration",
   "--hidden-import", "adb_automation.cli",
   "--hidden-import", "adb_automation.adb_keepalive",

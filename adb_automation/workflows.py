@@ -11,6 +11,10 @@ from pathlib import Path as _Path
 from .adb import RESOURCE_ROOT as _ADB_RESOURCE_ROOT
 from .adb import RUNTIME_ROOT as _ADB_RUNTIME_ROOT
 from .wait_settings import get_wait_seconds as _wait_seconds
+from .balance_monitor import (
+    DEFAULT_BALANCE_WARN_WAN, extract_havoc_balance_from_image, format_balance_wan,
+    is_balance_low, normalize_balance_warn_wan, save_account_balance,
+)
 from .qq_account_skip import (
     account_matches_skip, format_skip_summary, load_known_qq_accounts,
     normalize_skip_accounts, save_known_qq_accounts,
@@ -840,7 +844,44 @@ def _patch_robust_station_production():
 
     def run_delta_force_production_smart_clean(self):
         self._unreplenishable_stations = set()
+        # 文件名跨轮复用，不能按目录修改时间猜测本轮截图。
+        self._last_round_balance = None
+        self._balance_detail_path = None
         return original_prod_smart(self)
+
+    def _read_round_balance(self, runner, stations, all_busy):
+        try:
+            path = getattr(self, "_balance_detail_path", None)
+            if path is None and all_busy and stations:
+                self.check_stop_requested()
+                self.log("制作台均在生产，打开首个台子查看仓库余额")
+                tap = next(step for step in self.build_delta_force_station_open_steps(stations[0])
+                           if step.get("action") == "tap")
+                path = PROJECT_ROOT / "captures" / "gui_balance_probe.png"
+                runner.run_steps([dict(tap, allow_no_change=True)])
+                try:
+                    runner.sleep_interruptible(1.5)
+                    self.client.screenshot(path)
+                finally:
+                    self.check_stop_requested()
+                    runner.run_steps([{"action": "tap", "xp": 0.068, "yp": 0.046,
+                                       "allow_no_change": True, "note": "余额探查后返回特勤处"}])
+                    runner.sleep_interruptible(1.2)
+            if path is None:
+                return
+            balance = extract_havoc_balance_from_image(path)
+            if not balance:
+                self.log("本轮未能识别仓库余额，保留上次记录")
+                return
+            self._last_round_balance = balance
+            self.log(f"当前仓库哈夫币余额: {balance['display']}（原始: {balance['raw_text']}）")
+            warn = normalize_balance_warn_wan(getattr(self.options, "balance_warn_wan", None))
+            if is_balance_low(balance["amount"], warn):
+                self.log(f"⚠️ 低余额预警: 低于 {warn} 万")
+        except ScriptCancelled:
+            raise
+        except Exception as exc:
+            self.log(f"本轮余额检查失败，继续主流程: {type(exc).__name__}")
 
     def _dismiss_reward_and_retry(workflow, runner, station, index, pass_prefix, reward_score, reward_depth):
         workflow.log(f"{station['label']}: 点击槽位后出现领取奖励画面，先关闭奖励再复查，识别分数 {reward_score:.3f}")
@@ -938,6 +979,7 @@ def _patch_robust_station_production():
                 station, index, f"{pass_prefix}_open_skip_verify", "未进入详情，返回后复查当前状态"
             )
 
+        self._balance_detail_path = open_path
         self.log(f"{station['label']}: 已进入制作详情页，识别分数 {open_detail_score:.3f}")
         runner.run_steps(
             [
@@ -970,6 +1012,7 @@ def _patch_robust_station_production():
             self.log(f"{station['label']}: 点击槽位后未识别到制作详情页，跳过以避免误点，截图: {detail_path}")
             return state
 
+        self._balance_detail_path = detail_path
         self.log(f"{station['label']}: 已选中制作项，详情页识别分数 {detail_score:.3f}")
         needs_replenish = self.delta_force_detail_needs_replenish(detail_path)
         if needs_replenish and not self.options.delta_force_replenish:
@@ -998,6 +1041,7 @@ def _patch_robust_station_production():
             replenish_score = self.delta_force_replenish_list_score(replenish_list_path)
             if replenish_score is None:
                 if delta_force_station_detail_score(replenish_list_path) is not None:
+                    self._balance_detail_path = replenish_list_path
                     self.log(f"{station['label']}: 未出现一键补齐清单，可能按钮已执行生产，返回特勤处复查")
                     runner.run_steps(
                         [
@@ -1074,6 +1118,7 @@ def _patch_robust_station_production():
                         f"{station['label']}: 补齐后未回到制作详情页，停止以避免继续点错，截图: {replenish_check_path}"
                     )
 
+            self._balance_detail_path = replenish_check_path
             if self.delta_force_detail_needs_replenish(replenish_check_path):
                 self.log(f"{station['label']}: 一键补齐后材料仍不足，跳过制作")
                 unrep = getattr(self, "_unreplenishable_stations", None)
@@ -1113,6 +1158,7 @@ def _patch_robust_station_production():
     def run_delta_force_final_recheck_robust(self, runner, stations):
         self.log("所有勾选台子首轮处理完成，开始整体复查")
         unrep = getattr(self, "_unreplenishable_stations", set())
+        all_busy = not unrep
         for index, station in enumerate(stations, start=1):
             self.check_stop_requested()
             if station["key"] in unrep:
@@ -1122,9 +1168,11 @@ def _patch_robust_station_production():
             if state == "busy":
                 self.log(f"{station['label']}: 整体复查为生产中")
                 continue
+            all_busy = False
             self.log(f"{station['label']}: 整体复查发现 {self.delta_force_state_label(state)}，再处理一次")
             state = self.run_delta_force_station_smart(runner, station, index, pass_prefix="gui_final")
             self.log(f"{station['label']}: 整体复查处理后为 {self.delta_force_state_label(state)}")
+        _read_round_balance(self, runner, stations, all_busy)
 
     AutomationWorkflow.run_delta_force_production_smart = run_delta_force_production_smart_clean
     AutomationWorkflow.run_delta_force_station_smart = run_delta_force_station_smart_robust
@@ -1291,7 +1339,9 @@ def _patch_resilient_full_automation():
         account_records,
         roster,
         skip_keys=None,
+        warn_wan=DEFAULT_BALANCE_WARN_WAN,
     ):
+        balances = {}
         succeeded_labels = []
         failed_details = []
         attempted_keys = set()
@@ -1304,6 +1354,9 @@ def _patch_resilient_full_automation():
             attempted_keys.update(keys)
             label = (acct or {}).get("label") or f"第{rec['round']}轮未知账号"
             id_key = (acct or {}).get("key") or label
+            balance = rec.get("balance")
+            if balance and balance.get("amount") is not None:
+                balances[(acct or {}).get("qq_id") or id_key] = (label, balance["amount"])
             if rec.get("df_status") == "succeeded":
                 if id_key not in seen_ok_keys:
                     seen_ok_keys.add(id_key)
@@ -1332,6 +1385,12 @@ def _patch_resilient_full_automation():
             f"已执行成功账号({len(succeeded_labels)}): "
             + ("、".join(succeeded_labels) if succeeded_labels else "无")
         )
+        if balances:
+            entries = [f"{label}={format_balance_wan(amount)}" for label, amount in balances.values()]
+            workflow.log(f"账号余额汇总({len(entries)}): " + "、".join(entries))
+            low = [label for label, amount in balances.values() if is_balance_low(amount, warn_wan)]
+            if low:
+                workflow.log(f"⚠️ 低余额预警账号({len(low)}): " + "、".join(low))
         if failed_details:
             workflow.log(f"执行失败账号({len(failed_details)}): " + "；".join(failed_details))
         skipped = [a for a in roster if account_matches_skip(a, skip_keys)]
@@ -1412,8 +1471,25 @@ def _patch_resilient_full_automation():
                 _register_accounts(roster, roster_by_key, accounts)
                 known_accounts = save_known_qq_accounts(roster) or list(roster)
 
-        def _run_delta():
+        def _persist_balance(record):
+            account, balance = record.get("account"), record.get("balance")
+            if not account or not balance or account_matches_skip(account, skip_keys):
+                return
+            key = account.get("qq_id") or account.get("key")
+            if not key or key == record.get("saved_balance_key"):
+                return
+            try:
+                saved = save_account_balance(account, balance)
+                if saved.get(key, {}).get("amount") == balance["amount"]:
+                    record["saved_balance_key"] = key
+                else:
+                    self.log("余额未能写入缓存，继续主流程")
+            except Exception as exc:
+                self.log(f"余额缓存写入失败，继续主流程: {type(exc).__name__}")
+
+        def _run_delta(record):
             # 智能生产内部自行创建 runner，仅本次调用临时注入名单。
+            self._last_round_balance = None
             factory = self._runner
             had_override = "_runner" in vars(self)
             runners = []
@@ -1436,6 +1512,10 @@ def _patch_resilient_full_automation():
                     del self._runner
                 for runner in runners:
                     _remember_state(getattr(runner, "last_qq_account_state", None))
+                if self._last_round_balance is not None:
+                    record["balance"] = dict(self._last_round_balance)
+                    record.pop("saved_balance_key", None)
+                    _persist_balance(record)
 
         def _run_qq_steps(runner, steps):
             try:
@@ -1474,6 +1554,7 @@ def _patch_resilient_full_automation():
                 if isinstance(discovered_cur, dict) and not qq_state.get("switched_during_login"):
                     if attach_last_record and account_records:
                         account_records[-1]["account"] = dict(discovered_cur)
+                        _persist_balance(account_records[-1])
                     cycle_attempted.update(_account_keys(discovered_cur))
                     self.log(f"本轮 QQ 账号确认: {discovered_cur['label']}")
                 selected_target = qq_state.get("selected_target")
@@ -1587,6 +1668,7 @@ def _patch_resilient_full_automation():
                     record = {
                         "round": round_index,
                         "account": dict(current_expected) if isinstance(current_expected, dict) else None,
+                        "balance": None,
                         "df_status": "failed",
                         "df_error": "",
                         "switch_status": "skipped",
@@ -1597,7 +1679,7 @@ def _patch_resilient_full_automation():
                         cycle_attempted.update(_account_keys(current_expected))
 
                     try:
-                        _run_delta()
+                        _run_delta(record)
                         record["df_status"] = "succeeded"
                         df_succeeded += 1
                     except BaseException as exc:
@@ -1620,7 +1702,7 @@ def _patch_resilient_full_automation():
                             _recover_after_failure(self, exc, stop_dfm=True, stop_qq=True)
                             try:
                                 self.check_stop_requested()
-                                _run_delta()
+                                _run_delta(record)
                                 record["df_status"] = "succeeded"
                                 record["df_error"] = ""
                                 df_succeeded += 1
@@ -1693,6 +1775,7 @@ def _patch_resilient_full_automation():
                 account_records=account_records,
                 roster=roster,
                 skip_keys=skip_keys,
+                warn_wan=normalize_balance_warn_wan(getattr(options, "balance_warn_wan", None)),
             )
             if fatal_exc is not None:
                 raise fatal_exc
@@ -1712,20 +1795,23 @@ def _patch_qq_skip_options():
     original_from_config = WorkflowOptions.from_config.__func__
     original_to_config = WorkflowOptions.to_config
 
-    def init(self, *args, qq_skip_accounts=None, **kwargs):
+    def init(self, *args, qq_skip_accounts=None, balance_warn_wan=DEFAULT_BALANCE_WARN_WAN, **kwargs):
         original_init(self, *args, **kwargs)
         self.qq_skip_accounts = normalize_skip_accounts(qq_skip_accounts)
+        self.balance_warn_wan = normalize_balance_warn_wan(balance_warn_wan)
 
     @classmethod
     def from_config(cls, value):
         options = original_from_config(cls, value)
         if isinstance(value, dict):
             options.qq_skip_accounts = normalize_skip_accounts(value.get("qq_skip_accounts"))
+            options.balance_warn_wan = normalize_balance_warn_wan(value.get("balance_warn_wan"))
         return options
 
     def to_config(self):
         config = original_to_config(self)
         config["qq_skip_accounts"] = normalize_skip_accounts(getattr(self, "qq_skip_accounts", []))
+        config["balance_warn_wan"] = normalize_balance_warn_wan(getattr(self, "balance_warn_wan", None))
         return config
 
     WorkflowOptions.__init__ = init
